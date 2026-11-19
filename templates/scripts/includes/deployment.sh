@@ -25,6 +25,7 @@ Control installation parameters:
 Control target system:
 
   arch=...                 - use specified architecture of debian packages
+  dedicatedboot            - create and use dedicated /boot partition
   debianrelease=...        - install specified Debian release
   debianrepo=...           - hostname of Debian APT repository mirror
   debianrepotransport=...  - use specified transport for Debian repository
@@ -485,6 +486,13 @@ parted_execution() {
   else
     # unused partition if we don't run in an EFI environment
     parted -a optimal -s "${blockdevice}" mkpart primary 2M 512M
+    parted -a optimal -s "${blockdevice}" "name 2 'reserved'"
+  fi
+
+  # boot partition
+  if "${DEDICATED_BOOT}"; then
+    parted -a optimal -s "${blockdevice}" mkpart primary 512M 2048M
+    parted -a optimal -s "${blockdevice}" "name 3 'boot'"
   fi
 
   blockdev --flushbufs "${blockdevice}"
@@ -504,9 +512,16 @@ set_up_partition_table_noswraid() {
   clear_partition_table "$blockdevice"
 
   parted_execution "$blockdevice"
-  parted -a optimal -s "${blockdevice}" mkpart primary 512M 100%
-  parted -a optimal -s "${blockdevice}" "name 3 'Linux LVM'"
-  parted -a optimal -s "${blockdevice}" set 3 lvm on
+
+  local root_part_number=3
+  local root_start_size='512M'
+  if "${DEDICATED_BOOT}"; then
+    local root_part_number=4
+    local root_start_size='2048M'
+  fi
+  parted -a optimal -s "${blockdevice}" mkpart primary "${root_start_size}" 100%
+  parted -a optimal -s "${blockdevice}" "name ${root_part_number} 'Linux LVM'"
+  parted -a optimal -s "${blockdevice}" set "${root_part_number}" lvm on
   blockdev --flushbufs "${blockdevice}"
 
   local max_tries=60
@@ -592,21 +607,39 @@ set_up_partition_table_swraid() {
 
   parted_execution "/dev/${SWRAID_DISK1}"
 
-  parted -a optimal -s "/dev/${SWRAID_DISK1}" mkpart primary 512M 100%
-  parted -a optimal -s "/dev/${SWRAID_DISK1}" "name 3 'Linux RAID'"
-  parted -a optimal -s "/dev/${SWRAID_DISK1}" set 3 raid on
+  local root_part_number=3
+  local root_start_size='512M'
+  if "${DEDICATED_BOOT}"; then
+    local root_part_number=4
+    local root_start_size='2048M'
+    parted -a optimal -s "/dev/${SWRAID_DISK1}" set 3 raid on
+  fi
+
+  parted -a optimal -s "/dev/${SWRAID_DISK1}" mkpart primary "${root_start_size}" 100%
+  parted -a optimal -s "/dev/${SWRAID_DISK1}" "name ${root_part_number} 'Linux RAID'"
+  parted -a optimal -s "/dev/${SWRAID_DISK1}" set "${root_part_number}" raid on
 
   # clone partitioning from SWRAID_DISK1 to SWRAID_DISK2
   sgdisk "/dev/${SWRAID_DISK1}" -R "/dev/${SWRAID_DISK2}"
   # randomize the disk's GUID and all partitions' unique GUIDs after cloning
   sgdisk -G "/dev/${SWRAID_DISK2}"
 
-  local partlabel="Linux RAID"
   local max_tries=60
-  get_pvdevice_by_label_with_retries "/dev/${SWRAID_DISK1}" "${partlabel}" "${max_tries}" raidev1
-  get_pvdevice_by_label_with_retries "/dev/${SWRAID_DISK2}" "${partlabel}" "${max_tries}" raidev2
-
-  mdadm --create --run --verbose "${SWRAID_DEVICE}" --level=1 --raid-devices=2 "${raidev1}" "${raidev2}"
+  local device=''
+  declare -a labels=("Linux RAID")
+  if "${DEDICATED_BOOT}"; then
+    labels+=("boot")
+  fi
+  for partlabel in "${labels[@]}"; do
+    get_pvdevice_by_label_with_retries "/dev/${SWRAID_DISK1}" "${partlabel}" "${max_tries}" raidev1
+    get_pvdevice_by_label_with_retries "/dev/${SWRAID_DISK2}" "${partlabel}" "${max_tries}" raidev2
+    if [[ "${partlabel}" == "boot" ]]; then
+      device="${BOOT_DEVICE}"
+    else
+      device="${SWRAID_DEVICE}"
+    fi
+    mdadm --create --run --verbose "${device}" --level=1 --raid-devices=2 "${raidev1}" "${raidev2}"
+  done
 
   echo "Creating PV + VG on ${SWRAID_DEVICE}"
   pvcreate -ff -y "${SWRAID_DEVICE}"
@@ -619,6 +652,15 @@ set_up_partition_table() {
     set_up_partition_table_swraid
   else
     set_up_partition_table_noswraid
+  fi
+}
+
+create_boot_partition() {
+  if "${DEDICATED_BOOT}"; then
+    echo "Creating boot partition"
+    mkfs."${FILESYSTEM}" -FF "${BOOT_DEVICE}"
+  else
+    echo "No need to create dedicated boot partition"
   fi
 }
 
@@ -731,11 +773,13 @@ lvm_setup() {
   if "$NGCP_INSTALLER" ; then
     VG_NAME="ngcp"
     set_up_partition_table
+    create_boot_partition
     create_ngcp_partitions
     display_partition_table
   else
     VG_NAME="vg0"
     set_up_partition_table
+    create_boot_partition
     create_debian_partitions
     display_partition_table
   fi
@@ -1444,6 +1488,7 @@ unset SHELL
 ADDITIONAL_PACKAGES=(git augeas-tools gdisk qemu-guest-agent)
 ADJUST_FOR_LOW_PERFORMANCE=false
 ARCH=$(dpkg --print-architecture)
+BOOT_DEVICE="/dev/sda3"
 CARRIER_EDITION=false
 CE_EDITION=false
 CROLE=''
@@ -1451,6 +1496,7 @@ DEBIAN_RELEASE='trixie'
 DEBIAN_REPO_HOST="debian.sipwise.com"
 DEBIAN_REPO_TRANSPORT="https"
 DEBUG_MODE=false
+DEDICATED_BOOT=false
 DHCP=false
 DPL_MYSQL_REPLICATION=true
 EADDR=''
@@ -1540,6 +1586,9 @@ for param in "${PARAMS[@]}" ; do
       DEBUG_MODE=true
       enable_trace
       echo "CMD_LINE: ${CMD_LINE}"
+    ;;
+    dedicatedboot)
+      DEDICATED_BOOT=true
     ;;
     enablevmservices)
       ENABLE_VM_SERVICES=true
@@ -1762,6 +1811,14 @@ if [[ "${SWRAID}" = "true" ]] ; then
 else
   DISK_INFO="/dev/$DISK"
   GRUB_DISK="/dev/$DISK"
+fi
+
+if "${DEDICATED_BOOT}"; then
+  BOOT_DEVICE="/dev/${DISK}3"
+  if "${SWRAID}"; then
+    SWRAID_DEVICE="/dev/md1"
+    BOOT_DEVICE="/dev/md0"
+  fi
 fi
 
 ## detect environment {{{
@@ -2164,6 +2221,12 @@ fi
 # Add sipwise key into chroot
 debootstrap_sipwise_key
 
+mount "${ROOT_FS}" "${TARGET}"
+if "${DEDICATED_BOOT}"; then
+  mkdir "${TARGET}/boot"
+  mount "${BOOT_DEVICE}" "${TARGET}/boot"
+fi
+
 # install Debian
 # shellcheck disable=SC2086
 echo y | grml-debootstrap \
@@ -2176,7 +2239,7 @@ echo y | grml-debootstrap \
   --keep_src_list \
   --defaultinterfaces \
   -r "$DEBIAN_RELEASE" \
-  -t "$ROOT_FS" \
+  -t "${TARGET}" \
   $EFI_OPTION \
   $PRE_SCRIPTS_OPTION \
   $POST_SCRIPTS_OPTION \
@@ -2187,7 +2250,6 @@ if [ "${PIPESTATUS[1]}" != "0" ]; then
 fi
 
 sync
-mount "$ROOT_FS" "$TARGET"
 
 if [ -n "${DATA_PARTITION}" ] ; then
   mkdir -p "${TARGET}/ngcp-data"
@@ -2203,14 +2265,19 @@ if [ -d "${TARGET}/var/lib/apt/lists/auxfiles" ]; then
   rmdir "${TARGET}/var/lib/apt/lists/auxfiles"
 fi
 
-# MT#7805
-if "$NGCP_INSTALLER" ; then
-  cat << EOT | augtool --root="$TARGET"
-insert opt after /files/etc/fstab/*[file="/"]/opt[last()]
-set /files/etc/fstab/*[file="/"]/opt[last()] noatime
-save
-EOT
+if "${DEDICATED_BOOT}"; then
+  echo "Enabling boot partition ${BOOT_DEVICE} via /etc/fstab"
+  boot_uuid="$(blkid "${BOOT_DEVICE}" -s UUID -o value)"
+  cat >> "${TARGET}/etc/fstab" << EOF
+/dev/disk/by-uuid/${boot_uuid} /boot               ext4           defaults               0  0
+EOF
 fi
+
+echo "Enabling root partition /dev/mapper/ngcp-root via /etc/fstab"
+root_uuid="$(blkid /dev/mapper/ngcp-root -s UUID -o value)"
+  cat >> "${TARGET}/etc/fstab" << EOF
+/dev/disk/by-uuid/${root_uuid} /               auto           defaults,errors=remount-ro,noatime               0  1
+EOF
 
 # TT#41500: Make sure the timezone setup is coherent
 grml-chroot "${TARGET}" dpkg-reconfigure --frontend=noninteractive tzdata
@@ -2559,6 +2626,7 @@ umount ${TARGET}/proc    || true
 umount ${TARGET}/sys     || true
 umount ${TARGET}/dev/pts || true
 umount ${TARGET}/dev     || true
+umount ${TARGET}/boot    || true
 sync
 
 # unmount chroot - what else?
