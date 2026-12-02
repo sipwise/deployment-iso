@@ -2273,8 +2273,8 @@ if "${DEDICATED_BOOT}"; then
 EOF
 fi
 
-echo "Enabling root partition /dev/mapper/ngcp-root via /etc/fstab"
-root_uuid="$(blkid /dev/mapper/ngcp-root -s UUID -o value)"
+echo "Enabling root partition /dev/mapper/${VG_NAME}-root via /etc/fstab"
+  root_uuid="$(blkid /dev/mapper/${VG_NAME}-root -s UUID -o value)"
   cat >> "${TARGET}/etc/fstab" << EOF
 /dev/disk/by-uuid/${root_uuid} /               auto           defaults,errors=remount-ro,noatime               0  1
 EOF
