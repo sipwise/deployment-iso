@@ -73,7 +73,6 @@ Control target system:
   swraiddisk1=...          - the 1st device which will be used for software RAID
   swraiddisk2=...          - the 2nd device which will be used for software RAID
   targetdisk=...           - use specified disk to place the system
-  vagrant                  - add some tricks for creation of vagrant image
 
 
 The command line options correspond with the available bootoptions.
@@ -1040,177 +1039,6 @@ EOF
   fi
 }
 
-install_vbox_guest_additions_iso() {
-  echo "Downloading virtualbox-guest-additions ISO"
-
-  local virtualbox_dir="${TARGET}/usr/share/virtualbox"
-  local virtualbox_iso="VBoxGuestAdditions_7.2.0.iso"
-  local virtualbox_iso_checksum="43f7a1045cad0aab40e3af906fea37244ba6873b91b4e227245a14e51b399abd" # sha256
-  local virtualbox_iso_url_path="/files/${virtualbox_iso}"
-
-  mkdir -p "${virtualbox_dir}"
-  # hardcode filename here, so we can re-use it within vagrant_configuration()
-  vbox_isofile="${virtualbox_dir}/VBoxGuestAdditions.iso"
-  wget --retry-connrefused --no-verbose -c -O "${vbox_isofile}" "${SIPWISE_URL}${virtualbox_iso_url_path}"
-
-  if ! echo "${virtualbox_iso_checksum} ${vbox_isofile}" | sha256sum --check ; then
-    die "Error: failed to compute checksum for ${virtualbox_iso}. Exiting."
-  fi
-}
-
-vbox_adjust_vboxadd_service() {
-  mkdir -p "${TARGET}"/etc/systemd/system/vboxadd.service.d
-  mkdir -p "${TARGET}"/etc/systemd/system/vboxadd-service.service.d
-
-  cat > "${TARGET}"/etc/systemd/system/vboxadd.service.d/override.conf << EOF
-# deployed via deployment-iso's deployment.sh
-[Unit]
-ConditionVirtualization=oracle
-EOF
-
-  cat > "${TARGET}"/etc/systemd/system/vboxadd-service.service.d/override.conf << EOF
-# deployed via deployment-iso's deployment.sh
-[Unit]
-ConditionVirtualization=oracle
-EOF
-}
-
-vagrant_configuration() {
-  # bzip2, linux-headers-amd64 and make are required for VirtualBox Guest Additions installer
-  # less + sudo are required for Vagrant itself
-  echo "Installing software for VirtualBox Guest Additions installer"
-  if ! grml-chroot "${TARGET}" apt-get -y install bzip2 less libxmu6 linux-headers-amd64 make sudo ; then
-    die "Error: failed to install 'bzip2 less libxmu6 linux-headers-amd64 make sudo' packages."
-  fi
-
-  vagrant_ssh_pub_key='/var/tmp/id_rsa_sipwise.pub'
-  echo "Fetching Sipwise vagrant public key from builder.mgm.sipwise.com"
-  if ! wget -O "${vagrant_ssh_pub_key}" http://builder.mgm.sipwise.com/vagrant-ngcp/id_rsa_sipwise.pub ; then
-    die "Error: failed to wget public Sipwise SSH key for Vagrant boxes"
-  fi
-
-  case "${DEBIAN_RELEASE}" in
-    trixie)
-      # we need a newer virtualbox-guest-additions-iso version than present in Debian/trixie
-      install_vbox_guest_additions_iso
-      ;;
-    *)
-      if ! grml-chroot "${TARGET}" apt-get -y install 'virtualbox-guest-additions-iso' ; then
-        die "Error: failed to install 'virtualbox-guest-additions-iso' package."
-      fi
-      ;;
-  esac
-
-  if "$NGCP_INSTALLER" ; then
-    local SIPWISE_HOME="/nonexistent"
-    # it's necessary to use chroot instead of grml-chroot in variable=$() calls
-    # as grml-chroot also prints "Writing /etc/debian_chroot ..." line
-    # which breaks output
-    SIPWISE_HOME=$(chroot "${TARGET}" getent passwd 'sipwise' | cut -d':' -f6)
-    if [[ ! -d "${TARGET}/${SIPWISE_HOME}" ]] ; then
-      die "Error: cannot determine home of 'sipwise' user, it does not exist or not a directory: ${TARGET}/${SIPWISE_HOME}"
-    fi
-
-    # TODO: move PATH adjustment to ngcp-installer (ngcpcfg should have a template here)
-    if ! grep -q '^# Added for Vagrant' "${TARGET}/${SIPWISE_HOME}/.profile" 2>/dev/null ; then
-      echo "Adjusting PATH configuration for user Sipwise"
-      echo "# Added for Vagrant" >> "${TARGET}/${SIPWISE_HOME}/.profile"
-      echo "PATH=\$PATH:/sbin:/usr/sbin" >> "${TARGET}/${SIPWISE_HOME}/.profile"
-    fi
-
-    echo "Adjusting ssh configuration for user sipwise (add Vagrant SSH key)"
-    mkdir -p "${TARGET}/${SIPWISE_HOME}/.ssh/"
-    cat "${vagrant_ssh_pub_key}" >> "${TARGET}/${SIPWISE_HOME}/.ssh/sipwise_vagrant_key"
-    grml-chroot "${TARGET}" chown sipwise:sipwise "${SIPWISE_HOME}/.ssh" "${SIPWISE_HOME}/.ssh/sipwise_vagrant_key"
-    grml-chroot "${TARGET}" chmod 0600 "${SIPWISE_HOME}/.ssh/sipwise_vagrant_key"
-  fi
-
-  echo "Adjusting ssh configuration for user root"
-  mkdir -p "${TARGET}/root/.ssh/"
-  cat "${vagrant_ssh_pub_key}" >> "${TARGET}/root/.ssh/sipwise_vagrant_key"
-  grml-chroot "${TARGET}" chmod 0600 /root/.ssh/sipwise_vagrant_key
-  sed -i 's|^[#\s]*\(AuthorizedKeysFile.*\)$|\1 %h/.ssh/sipwise_vagrant_key|g' "${TARGET}/etc/ssh/sshd_config"
-
-  # see https://github.com/mitchellh/vagrant/issues/1673
-  # and https://bugs.launchpad.net/ubuntu/+source/xen-3.1/+bug/1167281
-  if ! grep -q 'adjusted for Vagrant' "${TARGET}/root/.profile" ; then
-    echo "Adding workaround for annoying bug 'stdin: is not a tty' Vagrant message"
-    sed -ri -e "s/mesg\s+n/# adjusted for Vagrant\ntty -s \&\& mesg n/" "${TARGET}/root/.profile"
-  fi
-
-  # shellcheck disable=SC2010
-  KERNELHEADERS=$(basename "$(ls -d "${TARGET}"/usr/src/linux-headers*amd64 | grep -v -- -rt-amd64 | sort -u -r -V | head -1)")
-  if [ -z "$KERNELHEADERS" ] ; then
-    die "Error: no kernel headers found for building the VirtualBox Guest Additions kernel module."
-  fi
-  KERNELVERSION=${KERNELHEADERS##linux-headers-}
-  if [ -z "$KERNELVERSION" ] ; then
-    die "Error: no kernel version could be identified."
-  fi
-
-  local VIRTUALBOX_DIR="${TARGET}/usr/share/virtualbox"
-  local VIRTUALBOX_ISO="VBoxGuestAdditions.iso"
-  local vbox_isofile="${VIRTUALBOX_DIR}/${VIRTUALBOX_ISO}"
-
-  if [ ! -r "$vbox_isofile" ] ; then
-    die "Error: could not find $vbox_isofile"
-  fi
-
-  # ensure we don't try to run vbox* services outside of VirtualBox environments
-  vbox_adjust_vboxadd_service
-
-  mkdir -p "${TARGET}/media/cdrom"
-  mountpoint "${TARGET}/media/cdrom" >/dev/null && umount "${TARGET}/media/cdrom"
-  mount -t iso9660 "${vbox_isofile}" "${TARGET}/media/cdrom/"
-  # avoid "ERROR: ld.so: object '/usr/lib/ngcp-deployment-scripts/fake-uname.so' from LD_PRELOAD cannot be preloaded: ignored."
-  # messages caused by the host system when running grml-chroot process
-  mkdir -p /usr/lib/ngcp-deployment-scripts/
-  if [ -r /mnt/usr/lib/ngcp-deployment-scripts/fake-uname.so ] ; then
-    cp /mnt/usr/lib/ngcp-deployment-scripts/fake-uname.so /usr/lib/ngcp-deployment-scripts/
-    FAKE_UNAME='/usr/lib/ngcp-deployment-scripts/fake-uname.so'
-  else
-    echo "File /mnt/usr/lib/ngcp-deployment-scripts/fake-uname.so does not exist (building base image without ngcp?)"
-    echo "Trying to retrieve fake-uname.so from ngcp-deployment-scripts of release-trunk..."
-    retrieve_deployment_scripts_fake_uname /tmp/
-    # we don't have /usr/lib/ngcp-deployment-scripts/, so use it
-    # via /tmp as that's automatically cleaned during reboot
-    cp /tmp/fake-uname.so /mnt/tmp/
-    FAKE_UNAME='/tmp/fake-uname.so'
-  fi
-
-  local vbox_systemd_workaround=false
-  if ! [ -d "${TARGET}/run/systemd/system" ] ; then
-    echo "Creating /run/systemd/system for systemd detection within VBoxLinuxAdditions"
-    mkdir -p "${TARGET}/run/systemd/system"
-    vbox_systemd_workaround=true
-  fi
-
-  grml-chroot "${TARGET}" env \
-    UTS_RELEASE="${KERNELVERSION}" LD_PRELOAD="${FAKE_UNAME}" \
-    /media/cdrom/VBoxLinuxAdditions.run --nox11 || true
-  tail -10 "${TARGET}/var/log/vboxadd-install.log"
-  umount "${TARGET}/media/cdrom/"
-
-  if "${vbox_systemd_workaround}" ; then
-    echo "Removing /run/systemd/system workaround for VBoxLinuxAdditions again"
-    rmdir "${TARGET}/run/systemd/system" || true
-  fi
-
-  # VBoxLinuxAdditions.run chooses /usr/lib64 as soon as this directory exists, which
-  # is the case for our PRO systems shipping the heartbeat-2 package; then the
-  # symlink /sbin/mount.vboxsf points to the non-existing /usr/lib64/VBoxGuestAdditions/mount.vboxsf
-  # file instead of pointing to /usr/lib/x86_64-linux-gnu/VBoxGuestAdditions/mount.vboxsf
-  if ! grml-chroot "${TARGET}" readlink -f /sbin/mount.vboxsf ; then
-    echo "Installing mount.vboxsf symlink to work around /usr/lib64 issue"
-    ln -sf /usr/lib/x86_64-linux-gnu/VBoxGuestAdditions/mount.vboxsf "${TARGET}/sbin/mount.vboxsf"
-  fi
-
-  if [ -d "${TARGET}/etc/.git" ]; then
-    echo "Commit /etc/* changes using etckeeper"
-    grml-chroot "${TARGET}" etckeeper commit "Vagrant/VirtualBox changes on /etc/*"
-  fi
-}
-
 check_puppet_rc() {
   local _puppet_rc="$1"
   local _expected_rc="$2"
@@ -1544,7 +1372,6 @@ SWRAID_DEVICE="/dev/md0"
 SWRAID=false
 TARGET='/mnt'
 TRUNK_VERSION=false
-VAGRANT=false
 VLAN_BOOT_INT=2
 VLAN_HA_INT=1721
 VLAN_RTP_EXT=1722
@@ -1712,9 +1539,6 @@ for param in "${PARAMS[@]}" ; do
     ;;
     swapfilesize=*)
       SWAPFILE_SIZE_MB="${param//swapfilesize=/}"
-    ;;
-    vagrant)
-      VAGRANT=true
     ;;
     ngcpmgmt=*)
       MANAGEMENT_IP="${param//ngcpmgmt=/}"
@@ -2483,11 +2307,6 @@ case "${DEBIAN_RELEASE}" in
     echo '# end of deployment.sh changes' >> "${TARGET}"/etc/ssh/sshd_config
     ;;
 esac
-
-if "$VAGRANT" ; then
-  echo "Bootoption vagrant present, executing vagrant_configuration."
-  vagrant_configuration
-fi
 
 if [ -n "$PUPPET" ] ; then
   set_deploy_status "puppet"
