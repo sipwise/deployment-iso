@@ -20,7 +20,7 @@ GRML2USB_VERSION='v0.20.14'
 
 usage () {
   echo "Usage: $0 compat <grml.iso> <mr version> <Debian dist>"
-  echo "Sample: $0 compat 'grml64-full_2014.11.iso' mr6.2.1 bullseye"
+  echo "Sample: $0 compat 'grml-sipwise-trixie.iso' trunk trixie"
   exit 1
 }
 

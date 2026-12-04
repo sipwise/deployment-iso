@@ -281,19 +281,8 @@ ensure_packages_installed() {
     "${TMPDIR}/cachedir/archives/partial"
   chown _apt -R "${TMPDIR}"
 
-  local deb_release
-  case "${DEBIAN_RELEASE}" in
-    buster|bullseye|bookworm|trixie|forky)
-      deb_release="${DEBIAN_RELEASE}"
-      echo "Using ${deb_release} as Debian repository for ${FUNCNAME[0]}"
-      ;;
-    *)
-      echo "Error: Unsupported Debian release '${DEBIAN_RELEASE}' in ensure_packages_installed()" >&2
-      exit 1
-      ;;
-  esac
-
-  echo "deb ${DEBIAN_URL}/debian/ ${deb_release} main contrib non-free" > \
+  echo "Using ${DEBIAN_RELEASE} as Debian repository for ${FUNCNAME[0]}"
+  echo "deb ${DEBIAN_URL}/debian/ ${DEBIAN_RELEASE} main contrib non-free" > \
     "${TMPDIR}/etc/sources.list"
 
   mkdir -p "${TMPDIR}"/etc/apt/apt.conf.d/
@@ -1590,6 +1579,13 @@ for param in "${PARAMS[@]}" ; do
   esac
 done
 
+case "${DEBIAN_RELEASE}" in
+  bookworm|trixie|forky)
+    ;;
+  *)
+    die "Error: Unsupported Debian release '${DEBIAN_RELEASE}'. Expected bookworm, trixie, or forky."
+    ;;
+esac
 
 disable_systemd_tmpfiles_clean
 
@@ -1671,20 +1667,15 @@ else
   exit 1
 fi
 
-case "${DEBIAN_RELEASE}" in
-  buster|bullseye|bookworm|trixie)
-    # nothing to do here
-    ;;
-  *)
-    if grep -q 'debianrepo=' /proc/cmdline 2>/dev/null ; then
-      echo "Not setting DEBIAN_REPO_HOST for '${DEBIAN_RELEASE}', as boot option 'debianrepo' is present"
-    else
-      # we use a new proxy/CDN approach starting with forky
-      DEBIAN_REPO_HOST="debian-cdn.sipwise.com"
-      echo "Setting DEBIAN_REPO_HOST for '${DEBIAN_RELEASE}' to '${DEBIAN_REPO_HOST}'"
-    fi
-    ;;
-esac
+if [[ "${DEBIAN_RELEASE}" == forky ]]; then
+  if grep -q 'debianrepo=' /proc/cmdline 2>/dev/null ; then
+    echo "Not setting DEBIAN_REPO_HOST for '${DEBIAN_RELEASE}', as boot option 'debianrepo' is present"
+  else
+    # we use a new proxy/CDN approach starting with forky
+    DEBIAN_REPO_HOST="debian-cdn.sipwise.com"
+    echo "Setting DEBIAN_REPO_HOST for '${DEBIAN_RELEASE}' to '${DEBIAN_REPO_HOST}'"
+  fi
+fi
 
 DEBIAN_URL="${DEBIAN_REPO_TRANSPORT}://${DEBIAN_REPO_HOST}"
 SIPWISE_URL="${SIPWISE_REPO_TRANSPORT}://${SIPWISE_REPO_HOST}"
@@ -1947,7 +1938,7 @@ else # "$NGCP_INSTALLER" = true
   echo "Install some essential packages for NGCP bootstrapping"
   # WARNING: consider to add NGCP packages to NGCP metapackage!
   cat >> /etc/debootstrap/packages << EOF
-# to be able to retrieve files, starting with Debian/buster no longer present by default
+# required to download files during NGCP bootstrapping
 wget
 # required for Software-RAID support
 mdadm
@@ -2001,28 +1992,13 @@ if "${EATMYDATA}"; then
 fi
 
 DEBOPT_OPTIONS=()
-pkg_usrmerge=""
-case "${DEBIAN_RELEASE}" in
-  stretch|buster|bullseye)
-    # don't install usrmerge before Debian/bookworm AKA v12; instead invoke with
-    # --no-merged-usr, which is a no-op in mmdebstrap (at least until v1.2.1),
-    # but force its usage to not be surprised if that default should ever change
-    DEBOPT_OPTIONS+=("--no-merged-usr")
-    ;;
-  *)
-    # to use a merged-/usr (expected for Debian/bookworm and newer), we need to
-    # tell mmdebstrap to include the usrmerge package
-    pkg_usrmerge=",usrmerge"
-    ;;
-esac
-
 case "${DEBIAN_RELEASE}" in
   forky)
-    # isc-dhcp-client is no longer available
-    DEBOPT_OPTIONS+=("--variant=minbase --include=systemd,systemd-sysv,init,zstd,dhcpcd-base,ifupdown,ca-certificates,qemu-guest-agent${pkg_eatmydata}${pkg_usrmerge}")
+    # isc-dhcp-client is no longer available + usrmerge no longer relevant
+    DEBOPT_OPTIONS+=("--variant=minbase --include=systemd,systemd-sysv,init,zstd,dhcpcd-base,ifupdown,ca-certificates,qemu-guest-agent${pkg_eatmydata}")
     ;;
   *)
-    DEBOPT_OPTIONS+=("--variant=minbase --include=systemd,systemd-sysv,init,zstd,isc-dhcp-client,ifupdown,ca-certificates,qemu-guest-agent${pkg_eatmydata}${pkg_usrmerge}")
+    DEBOPT_OPTIONS+=("--variant=minbase --include=systemd,systemd-sysv,init,zstd,isc-dhcp-client,ifupdown,ca-certificates,qemu-guest-agent${pkg_eatmydata},usrmerge")
     ;;
 esac
 
@@ -2271,8 +2247,7 @@ EOT
     cp /tmp/grml-debootstrap.log "${TARGET}"/var/log/
   fi
 
-  # network interfaces need to be renamed eth*->neth* with mr9.5 / Debian
-  # bullseye, and not left with grml-bootstrap defaults
+  # Match the interface names used by NGCP's persistent udev rules.
   echo "Renaming eth*->neth* in /etc/network/interfaces ..."
   sed -i '/eth[0-9]/ s|eth|neth|g' "${TARGET}/etc/network/interfaces"
   echo "Content of resulting /etc/network/interfaces:"
@@ -2293,20 +2268,15 @@ EOT
 fi
 
 # MT#61265 avoid "penalty: failed authentication" in automated SSH/SCP actions in Jenkins jobs
-case "${DEBIAN_RELEASE}" in
-  buster|bullseye|bookworm)
-    # nothing to do here
-    ;;
-  *)
-    echo "Adjusting /etc/ssh/sshd_config for Debian release '${DEBIAN_RELEASE}'"
-    echo '# added by deployment.sh' >> "${TARGET}"/etc/ssh/sshd_config
+if [[ "${DEBIAN_RELEASE}" != bookworm ]]; then
+  echo "Adjusting /etc/ssh/sshd_config for Debian release '${DEBIAN_RELEASE}'"
+  echo '# added by deployment.sh' >> "${TARGET}"/etc/ssh/sshd_config
 
-    echo "Disabling PerSourcePenalties in /etc/ssh/sshd_config"
-    echo 'PerSourcePenalties no'    >> "${TARGET}"/etc/ssh/sshd_config
+  echo "Disabling PerSourcePenalties in /etc/ssh/sshd_config"
+  echo 'PerSourcePenalties no'    >> "${TARGET}"/etc/ssh/sshd_config
 
-    echo '# end of deployment.sh changes' >> "${TARGET}"/etc/ssh/sshd_config
-    ;;
-esac
+  echo '# end of deployment.sh changes' >> "${TARGET}"/etc/ssh/sshd_config
+fi
 
 if [ -n "$PUPPET" ] ; then
   set_deploy_status "puppet"
@@ -2322,18 +2292,12 @@ if [ -n "$PUPPET" ] ; then
     grml-chroot "${TARGET}" apt-get -y install dirmngr
   fi
 
-  # puppetlabs doesn't provide packages for Debian/trixie yet, so use
-  # the AIO packages from the bookworm repos for now,
-  puppet_deb_release="${DEBIAN_RELEASE}"
-  case "${DEBIAN_RELEASE}" in
-    buster|bullseye|bookworm)
-      # nothing to do here
-      ;;
-    *)
-      puppet_deb_release="bookworm"
-      echo "WARN: enabling ${puppet_deb_release} puppetlabs repository for ${DEBIAN_RELEASE} (see PA-4995)"
-      ;;
-  esac
+  # puppetlabs doesn't provide packages for Debian/trixie or newer,
+  # so use the AIO packages from the bookworm repos for now,
+  puppet_deb_release="bookworm"
+  if [[ "${DEBIAN_RELEASE}" != "${puppet_deb_release}" ]]; then
+    echo "WARN: enabling ${puppet_deb_release} puppetlabs repository for ${DEBIAN_RELEASE} (see PA-4995)"
+  fi
 
   # we need apt pinning, otherwise we get puppet-agent from Debian
   echo "WARN: installing apt preferences for 'puppet-agent' package from upstream"
