@@ -73,6 +73,7 @@ Control target system:
   swraiddisk1=...          - the 1st device which will be used for software RAID
   swraiddisk2=...          - the 2nd device which will be used for software RAID
   targetdisk=...           - use specified disk to place the system
+  vagrant                  - install the Sipwise Vagrant SSH key for root and, on NGCP, sipwise
 
 
 The command line options correspond with the available bootoptions.
@@ -1028,6 +1029,38 @@ EOF
   fi
 }
 
+# TODO - the "vagrant" naming + SSH key should be migrated to something else
+configure_vagrant_ssh() {
+  vagrant_ssh_pub_key='/var/tmp/id_rsa_sipwise.pub'
+  echo "Fetching Sipwise vagrant public key from builder.mgm.sipwise.com"
+  if ! wget -O "${vagrant_ssh_pub_key}" http://builder.mgm.sipwise.com/vagrant-ngcp/id_rsa_sipwise.pub ; then
+    die "Error: failed to wget public Sipwise SSH key for Vagrant boxes"
+  fi
+
+  if "$NGCP_INSTALLER" ; then
+    local SIPWISE_HOME="/nonexistent"
+    # it's necessary to use chroot instead of grml-chroot in variable=$() calls
+    # as grml-chroot also prints "Writing /etc/debian_chroot ..." line
+    # which breaks output
+    SIPWISE_HOME=$(chroot "${TARGET}" getent passwd 'sipwise' | cut -d':' -f6)
+    if [[ ! -d "${TARGET}/${SIPWISE_HOME}" ]] ; then
+      die "Error: cannot determine home of 'sipwise' user, it does not exist or not a directory: ${TARGET}/${SIPWISE_HOME}"
+    fi
+
+    echo "Adjusting ssh configuration for user sipwise (add Vagrant SSH key)"
+    mkdir -p "${TARGET}/${SIPWISE_HOME}/.ssh/"
+    cat "${vagrant_ssh_pub_key}" >> "${TARGET}/${SIPWISE_HOME}/.ssh/sipwise_vagrant_key"
+    grml-chroot "${TARGET}" chown sipwise:sipwise "${SIPWISE_HOME}/.ssh" "${SIPWISE_HOME}/.ssh/sipwise_vagrant_key"
+    grml-chroot "${TARGET}" chmod 0600 "${SIPWISE_HOME}/.ssh/sipwise_vagrant_key"
+  fi
+
+  echo "Adjusting ssh configuration for user root"
+  mkdir -p "${TARGET}/root/.ssh/"
+  cat "${vagrant_ssh_pub_key}" >> "${TARGET}/root/.ssh/sipwise_vagrant_key"
+  grml-chroot "${TARGET}" chmod 0600 /root/.ssh/sipwise_vagrant_key
+  sed -i 's|^[#\s]*\(AuthorizedKeysFile.*\)$|\1 %h/.ssh/sipwise_vagrant_key|g' "${TARGET}/etc/ssh/sshd_config"
+}
+
 check_puppet_rc() {
   local _puppet_rc="$1"
   local _expected_rc="$2"
@@ -1361,6 +1394,7 @@ SWRAID_DEVICE="/dev/md0"
 SWRAID=false
 TARGET='/mnt'
 TRUNK_VERSION=false
+VAGRANT=false
 VLAN_BOOT_INT=2
 VLAN_HA_INT=1721
 VLAN_RTP_EXT=1722
@@ -1528,6 +1562,9 @@ for param in "${PARAMS[@]}" ; do
     ;;
     swapfilesize=*)
       SWAPFILE_SIZE_MB="${param//swapfilesize=/}"
+    ;;
+    vagrant)
+      VAGRANT=true
     ;;
     ngcpmgmt=*)
       MANAGEMENT_IP="${param//ngcpmgmt=/}"
@@ -2276,6 +2313,10 @@ if [[ "${DEBIAN_RELEASE}" != bookworm ]]; then
   echo 'PerSourcePenalties no'    >> "${TARGET}"/etc/ssh/sshd_config
 
   echo '# end of deployment.sh changes' >> "${TARGET}"/etc/ssh/sshd_config
+fi
+
+if "${VAGRANT}" ; then
+  configure_vagrant_ssh
 fi
 
 if [ -n "$PUPPET" ] ; then
