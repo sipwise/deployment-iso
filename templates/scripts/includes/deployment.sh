@@ -1037,6 +1037,11 @@ configure_vagrant_ssh() {
     die "Error: failed to wget public Sipwise SSH key for Vagrant boxes"
   fi
 
+  echo "Installing essential packages"
+  if ! grml-chroot "${TARGET}" apt-get -y install sudo ; then
+    die "Error: failed to install 'sudo' package."
+  fi
+
   if "$NGCP_INSTALLER" ; then
     local SIPWISE_HOME="/nonexistent"
     # it's necessary to use chroot instead of grml-chroot in variable=$() calls
