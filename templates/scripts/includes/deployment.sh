@@ -1063,7 +1063,10 @@ configure_vagrant_ssh() {
   mkdir -p "${TARGET}/root/.ssh/"
   cat "${vagrant_ssh_pub_key}" >> "${TARGET}/root/.ssh/sipwise_vagrant_key"
   grml-chroot "${TARGET}" chmod 0600 /root/.ssh/sipwise_vagrant_key
-  sed -i 's|^[#\s]*\(AuthorizedKeysFile.*\)$|\1 %h/.ssh/sipwise_vagrant_key|g' "${TARGET}/etc/ssh/sshd_config"
+  sed -i \
+    -e 's|^[#\s]*\(AuthorizedKeysFile.*\)$|\1 %h/.ssh/sipwise_vagrant_key|g' \
+    -e 's|^[#\s]*\(UseDNS\).*$|UseDNS yes|g' \
+    "${TARGET}/etc/ssh/sshd_config"
 }
 
 check_puppet_rc() {
